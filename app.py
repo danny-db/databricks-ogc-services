@@ -802,8 +802,9 @@ ADMIN_HTML = """
         <div class="card">
             <h2>WMS Endpoint</h2>
             <div class="wms-url">
-                <code>{base_url}wms</code>
+                <code>http://localhost:8080/wms</code>
             </div>
+            <p class="hint" style="margin-top: 0.5rem;">Connect QGIS to the local proxy URL above (requires local_proxy.py running)</p>
         </div>
         
         <div class="card">

@@ -261,14 +261,19 @@ async def proxy_admin(request: Request, path: str = ""):
         content_type = response.headers.get("Content-Type", "text/html")
         
         # Rewrite URLs in admin HTML to use local proxy
-        if b"text/html" in content_type.encode() or b"<html" in content.lower():
-            local_url = f"http://localhost:{LOCAL_PORT}/wms"
+        if "text/html" in content_type or b"<html" in content.lower():
+            local_wms_url = f"http://localhost:{LOCAL_PORT}/wms"
             # Replace any internal URLs with proxy URL
-            content = content.replace(b"https://localhost:8000/wms", local_url.encode())
-            content = content.replace(b"http://localhost:8000/wms", local_url.encode())
+            content = content.replace(b"https://localhost:8000/wms", local_wms_url.encode())
+            content = content.replace(b"http://localhost:8000/wms", local_wms_url.encode())
+            content = content.replace(b"https://localhost:8000wms", local_wms_url.encode())
             content = content.replace(
                 DATABRICKS_APP_URL.encode() + b"/wms",
-                local_url.encode()
+                local_wms_url.encode()
+            )
+            content = content.replace(
+                DATABRICKS_APP_URL.encode() + b"wms",
+                local_wms_url.encode()
             )
         
         return Response(
