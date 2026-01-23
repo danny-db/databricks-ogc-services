@@ -2,7 +2,14 @@
 
 A Web Map Service (WMS) 1.3.0 server hosted on Databricks Apps, serving Cloud Optimized GeoTIFFs (COGs) stored in Unity Catalog Volumes.
 
-## Architecture
+## Release Notes
+
+| Release | Status | Description |
+|---------|--------|-------------|
+| **1.0** | ✅ Current | Local proxy architecture for OAuth bridging |
+| **2.0** | 🔜 Planned | Direct QGIS-to-Databricks OAuth (no proxy) |
+
+## Architecture (Release 1.0)
 
 ```
 ┌─────────┐      ┌─────────────┐      ┌──────────────────┐      ┌─────────────────┐
@@ -15,19 +22,19 @@ A Web Map Service (WMS) 1.3.0 server hosted on Databricks Apps, serving Cloud Op
      └──────────────────┴──────────────────────┴────────────────────────┘
 ```
 
-## Why This Architecture?
+## Why This Architecture? (Release 1.0)
 
 ### The Challenge
 
 Databricks Apps enforces OAuth authentication at the gateway level for **all external requests**. This means:
 
 1. **Direct PAT authentication won't work** - Requests with PAT tokens get redirected to OAuth login
-2. **QGIS doesn't support OAuth** - GIS clients like QGIS only support Basic auth or API keys
-3. **OAuth tokens are required** - The Databricks Apps gateway validates OAuth before requests reach the app
+2. **OAuth tokens are required** - The Databricks Apps gateway validates OAuth before requests reach the app
+3. **Complex OAuth flow** - Databricks OAuth requires specific configuration for external clients
 
-### The Solution: Local Proxy
+### Release 1.0 Solution: Local Proxy
 
-A local proxy bridges the gap between QGIS and Databricks OAuth:
+For the initial release, a local proxy bridges the gap between QGIS and Databricks OAuth:
 
 1. **User logs into Databricks** via browser → gets OAuth token
 2. **Local proxy stores the token** in memory
@@ -43,12 +50,22 @@ A local proxy bridges the gap between QGIS and Databricks OAuth:
 - ✅ **Standard WMS**: GIS clients work with standard WMS protocol
 - ✅ **Audit trail**: Databricks logs show who accessed what
 
-### Limitations
+### Limitations (Release 1.0)
 
 - ❌ **Requires local proxy**: Each user needs to run the proxy on their machine
 - ❌ **Token expiration**: OAuth tokens expire (~1 hour), requiring refresh
 - ❌ **Not fully automated**: Users must manually copy token from browser
 - ❌ **Large files**: Very large COGs (700MB+) may timeout for full-extent requests
+
+### Release 2.0 Roadmap: Direct OAuth
+
+QGIS supports OAuth authentication. The next release will enable direct QGIS-to-Databricks connection:
+
+**Planned improvements:**
+- 🔜 Configure QGIS OAuth to authenticate directly with Databricks
+- 🔜 Eliminate the need for local proxy
+- 🔜 Automatic token refresh within QGIS
+- 🔜 Simplified user experience
 
 ## Files
 
