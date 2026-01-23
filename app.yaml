@@ -1,0 +1,16 @@
+command:
+  - python
+  - app.py
+
+# ============================================================================
+# Authentication Note
+# ============================================================================
+# Databricks Apps requires OAuth at the gateway level for ALL external requests.
+# Direct PAT authentication from QGIS/curl won't work - you'll get an OAuth redirect.
+#
+# Current Architecture (Required):
+#   QGIS → Local Proxy (localhost:8080) → Databricks App (OAuth) → UC Volumes
+#
+# The local proxy injects the OAuth token obtained from browser login.
+# No WMS_PAT needed since OAuth tokens are validated by the gateway.
+# ============================================================================
