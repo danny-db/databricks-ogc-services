@@ -1,0 +1,82 @@
+# Databricks Asset Bundle: deploys the Databricks OGC Services app (WMS + WFS) and everything it needs.
+#
+#   databricks bundle deploy -t dev --var warehouse_id=<id> --var catalog=<catalog> --var schema=<schema>
+#   databricks bundle run ogc_services -t dev        # start the app (and restart after scope changes)
+#
+# What it creates:
+#   - a Volume <catalog>.<schema>.ogc_services_config for the curated layer list
+#   - the app, with user authorisation scopes sql + files.files, the SQL warehouse attached,
+#     and read/write on the config Volume for the app's service principal
+bundle:
+  name: databricks-ogc-services
+
+sync:
+  exclude:            # only the app's own files are uploaded
+    - tests
+    - examples
+    - docs
+    - pytest.ini
+
+variables:
+  warehouse_id:
+    description: ID of the SQL warehouse that serves WFS queries (users need Can use on it)
+  catalog:
+    description: Catalog for the app's config Volume (must exist)
+  schema:
+    description: Schema for the app's config Volume (must exist)
+  app_name:
+    description: Name of the app (lowercase letters, numbers and hyphens; max 30 characters)
+    default: ogc-services
+  admin_emails:
+    description: Comma-separated emails of users who may change layers (empty = nobody can change them in the app)
+    default: ""
+
+resources:
+  volumes:
+    ogc_services_config:
+      catalog_name: ${var.catalog}
+      schema_name: ${var.schema}
+      name: ogc_services_config
+      comment: Curated WMS/WFS layer list for the ${var.app_name} app
+
+  apps:
+    ogc_services:
+      name: ${var.app_name}
+      description: Databricks OGC Services - WMS + WFS for Unity Catalog, read as the signed-in user
+      source_code_path: ./
+      user_api_scopes:
+        - sql
+        - files.files
+      resources:
+        - name: sql-warehouse
+          sql_warehouse:
+            id: ${var.warehouse_id}
+            permission: CAN_USE
+        - name: config-volume-read
+          uc_securable:
+            securable_type: VOLUME
+            securable_full_name: ${var.catalog}.${var.schema}.${resources.volumes.ogc_services_config.name}
+            permission: READ_VOLUME
+        - name: config-volume-write
+          uc_securable:
+            securable_type: VOLUME
+            securable_full_name: ${var.catalog}.${var.schema}.${resources.volumes.ogc_services_config.name}
+            permission: WRITE_VOLUME
+      config:
+        command: ["python", "app.py"]
+        env:
+          - name: DATABRICKS_WAREHOUSE_ID
+            value_from: sql-warehouse
+          - name: LAYERS_CONFIG_PATH
+            value: /Volumes/${var.catalog}/${var.schema}/${resources.volumes.ogc_services_config.name}/layers.json
+          - name: ADMIN_EMAILS
+            value: ${var.admin_emails}
+
+targets:
+  dev:
+    mode: development
+    default: true
+  prod:
+    mode: production
+    workspace:
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}

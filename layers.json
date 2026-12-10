@@ -1,13 +1,4 @@
-[
-  {
-    "name": "example_cog",
-    "title": "Example COG from UC Volume",
-    "path": "/Volumes/<catalog>/<schema>/<volume>/example.tif",
-    "crs": "EPSG:4326",
-    "bbox": [-180.0, -90.0, 180.0, 90.0],
-    "styles": [],
-    "supported_crs": ["EPSG:4326"],
-    "bands": [1, 2, 3]
-  }
-]
-
+{
+  "rasters": [],
+  "features": []
+}
