@@ -3,4 +3,7 @@ uvicorn
 rasterio
 numpy
 pillow
-
+databricks-sql-connector>=4.0
+databricks-sdk
+python-multipart
+defusedxml

@@ -2,15 +2,18 @@ command:
   - python
   - app.py
 
-# ============================================================================
-# Authentication Note
-# ============================================================================
-# Databricks Apps requires OAuth at the gateway level for ALL external requests.
-# Direct PAT authentication from QGIS/curl won't work - you'll get an OAuth redirect.
+# Used by manual deploys (databricks apps deploy). Bundle deploys (databricks.yml) set
+# the command and env themselves.
 #
-# Current Architecture (Required):
-#   QGIS → Local Proxy (localhost:8080) → Databricks App (OAuth) → UC Volumes
-#
-# The local proxy injects the OAuth token obtained from browser login.
-# No WMS_PAT needed since OAuth tokens are validated by the gateway.
-# ============================================================================
+# Databricks OGC Services (WMS + WFS). No proxy: GIS clients send their own
+# Databricks OAuth token; the Apps gateway forwards it and every read runs as
+# that user. Required app settings (see README):
+#   - User authorization scopes: sql, files.files
+#   - Resource: a SQL warehouse with key "sql-warehouse" (CAN USE)
+env:
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: sql-warehouse
+  - name: LAYERS_CONFIG_PATH          # curated layer list, kept across restarts
+    value: /Volumes/<catalog>/<schema>/<volume>/layers.json
+  - name: ADMIN_EMAILS                # who may change layers (empty = nobody can change them in the app)
+    value: you@example.com

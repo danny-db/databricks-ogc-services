@@ -1,0 +1,69 @@
+# User guide site (GitHub Pages). Source: the Markdown pages in docs/.
+# Build locally:  pip install "mkdocs<2" "mkdocs-material>=9.5,<10" mdx-truly-sane-lists && mkdocs serve
+site_name: Databricks OGC Services
+site_description: WMS and WFS for Unity Catalog on a Databricks App, read as the signed-in user, for QGIS, ArcGIS Pro and GDAL.
+site_url: https://danny-db.github.io/databricks-ogc-services/
+repo_url: https://github.com/danny-db/databricks-ogc-services
+repo_name: danny-db/databricks-ogc-services
+edit_uri: edit/main/docs/
+copyright: MIT License · Not an official Databricks product
+
+docs_dir: docs
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  palette:
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+  font:
+    text: Inter
+    code: JetBrains Mono
+  features:
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - navigation.footer
+    - navigation.instant
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+
+extra_css:
+  - assets/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - mdx_truly_sane_lists:     # nested lists indented like on GitHub (2-3 spaces)
+      nested_indent: 3
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Connect your GIS tool:
+      - QGIS: connect-qgis.md
+      - ArcGIS: connect-arcgis.md
+      - GDAL, Python and web maps: connect-other-tools.md

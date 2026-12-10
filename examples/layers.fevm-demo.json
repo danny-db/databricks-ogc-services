@@ -1,0 +1,37 @@
+{
+  "rasters": [
+    {
+      "name": "landcover_2024",
+      "title": "Australian land cover 2024 (Geoscience Australia)",
+      "path": "/Volumes/danny_catalog/wms_dev/cogs/ga_ls_landcover_class_cyear_3_mosaic_2024--P1Y_level3.tif"
+    },
+    {
+      "name": "wildfires",
+      "title": "Wildfires (Northern California)",
+      "path": "/Volumes/danny_catalog/wms_dev/cogs/wildfires.tiff"
+    }
+  ],
+  "features": [
+    {
+      "name": "groundwater_prohibition_areas",
+      "title": "Groundwater prohibition areas (SA)",
+      "table": "danny_catalog.workshop.groundwater_prohibition_areas",
+      "geometry_column": "geometry",
+      "id_column": "object_id"
+    },
+    {
+      "name": "fatal_crashes",
+      "title": "Fatal road crashes (Victoria)",
+      "sql": "SELECT ACCIDENT_NO, ACCIDENT_DATE, SEVERITY, LGA_NAME, ROAD_NAME, SPEED_ZONE, FATALITY, ST_POINT(LONGITUDE, LATITUDE, 4326) AS geom FROM danny_catalog.dtp_schema.victorian_road_crash_data WHERE LATITUDE IS NOT NULL AND FATALITY > 0",
+      "geometry_column": "geom",
+      "id_column": "ACCIDENT_NO"
+    },
+    {
+      "name": "crash_hotspots_h3",
+      "title": "Crash hotspots, H3 resolution 7 (Victoria)",
+      "sql": "WITH cells AS (SELECT h3_longlatash3(LONGITUDE, LATITUDE, 7) AS h3_cell, COUNT(*) AS crashes, SUM(FATALITY) AS fatalities FROM danny_catalog.dtp_schema.victorian_road_crash_data WHERE LATITUDE IS NOT NULL GROUP BY 1) SELECT CAST(h3_cell AS STRING) AS h3_cell, crashes, fatalities, ST_SETSRID(ST_GEOMFROMWKT(h3_boundaryaswkt(h3_cell)), 4326) AS geom FROM cells WHERE crashes >= 20",
+      "geometry_column": "geom",
+      "id_column": "h3_cell"
+    }
+  ]
+}

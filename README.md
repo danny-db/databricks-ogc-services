@@ -1,307 +1,147 @@
-# WMS Server on Databricks Apps
+# Databricks OGC Services (WMS + WFS on Databricks Apps)
 
-A Web Map Service (WMS) 1.3.0 server hosted on Databricks Apps, serving Cloud Optimized GeoTIFFs (COGs) stored in Unity Catalog Volumes.
+Serve Unity Catalog data to any GIS tool as standard OGC services, straight from a Databricks App:
 
-## Release Notes
+- **WMS 1.3.0** for rasters: Cloud Optimised GeoTIFFs in Unity Catalog Volumes, reprojected on the fly
+- **WFS 2.0** for vector features: Unity Catalog tables, or SELECT queries, read through a SQL warehouse
 
-| Release | Status | Description |
-|---------|--------|-------------|
-| **1.0** | ✅ Current | Local proxy architecture for OAuth bridging |
-| **2.0** | 🔜 Planned | Direct QGIS-to-Databricks OAuth (no proxy) |
-
-## Architecture (Release 1.0)
+Every request is read **as the signed-in user**, so their Unity Catalog grants, row filters and column masks apply. There's no proxy to run and no token to copy: GIS clients sign in to Databricks and send their own OAuth token.
 
 ```
-┌─────────┐      ┌─────────────┐      ┌──────────────────┐      ┌─────────────────┐
-│  QGIS   │ ──── │ Local Proxy │ ──── │ Databricks App   │ ──── │ COGs in UC      │
-│ ArcGIS  │ HTTP │ (localhost) │ OAuth│ (WMS Server)     │ API  │ Volumes         │
-└─────────┘      └─────────────┘      └──────────────────┘      └─────────────────┘
-     │                  │                      │                        │
-     │    WMS Requests  │   + OAuth Token      │   Files API            │
-     │    (GetMap, etc) │   Injection          │   with Bearer Token    │
-     └──────────────────┴──────────────────────┴────────────────────────┘
+┌────────────────────┐   HTTPS + Authorization: Bearer <OAuth token>   ┌──────────────────────┐   as the user   ┌──────────────────────┐
+│ QGIS · ArcGIS Pro  │ ──────────────────────────────────────────────▶ │ Databricks App       │ ──────────────▶ │ UC Volumes (rasters) │
+│ GDAL · Python · web│                                                 │ (WMS + WFS, FastAPI) │                 │ SQL warehouse (UC    │
+└────────────────────┘                                                 └──────────────────────┘                 │ tables)              │
+                                                                                                                 └──────────────────────┘
 ```
 
-## Why This Architecture? (Release 1.0)
+> **New here?** [Getting started](docs/getting-started.md) takes you from nothing to these layers on a QGIS map in about 20 minutes, step by step. The full user guide is also at **[danny-db.github.io/databricks-ogc-services](https://danny-db.github.io/databricks-ogc-services/)**.
 
-### The Challenge
+[![Setup video: Databricks OGC Services, step by step (3 min 46 s)](docs/setup-video-thumbnail.jpg)](https://youtu.be/K_V765OfF88)
 
-Databricks Apps enforces OAuth authentication at the gateway level for **all external requests**. This means:
+The same steps on video: deploy the app, publish a layer, and add it to QGIS with the [Databricks DBSQL Connector](https://github.com/danny-db/qgis-databricks-connector) plugin ([plugin walkthrough](https://youtu.be/nWkSOAIpE7o)).
 
-1. **Direct PAT authentication won't work** - Requests with PAT tokens get redirected to OAuth login
-2. **OAuth tokens are required** - The Databricks Apps gateway validates OAuth before requests reach the app
-3. **Complex OAuth flow** - Databricks OAuth requires specific configuration for external clients
+## Connect a GIS tool
 
-### Release 1.0 Solution: Local Proxy
+| Tool | How | Guide |
+|---|---|---|
+| **QGIS** (recommended) | Databricks DBSQL Connector plugin → **Add Databricks Map Service...**: pick the app, tick layers. Sign-in renews itself | [docs/connect-qgis.md](docs/connect-qgis.md) |
+| QGIS without the plugin | Built-in OAuth2 sign-in (Authorization Code with PKCE, using an OAuth app an account admin registers once) + a WMS/WFS connection | [docs/connect-qgis.md](docs/connect-qgis.md#manual-setup-without-the-plugin) |
+| **ArcGIS Pro** | OAuth 2.0 authentication connection + OGC WMS/WFS connection | [docs/connect-arcgis.md](docs/connect-arcgis.md) |
+| ArcGIS Online / Portal | Not directly (they can't send OAuth tokens to OGC services). Options in the guide | [docs/connect-arcgis.md](docs/connect-arcgis.md#arcgis-online-and-arcgis-enterprise-portal) |
+| **GDAL/OGR, Python, web maps** | Send `Authorization: Bearer <token>` | [docs/connect-other-tools.md](docs/connect-other-tools.md) |
 
-For the initial release, a local proxy bridges the gap between QGIS and Databricks OAuth:
+Open the app in a browser to see its exact WMS/WFS URLs, the layers you can see, and who you're signed in as.
 
-1. **User logs into Databricks** via browser → gets OAuth token
-2. **Local proxy stores the token** in memory
-3. **QGIS connects to local proxy** (no auth needed)
-4. **Proxy injects OAuth token** and forwards to Databricks App
-5. **Databricks App uses token** to access COGs in UC Volumes (On-Behalf-Of)
+## Endpoints
 
-### Benefits
+| Endpoint | What |
+|---|---|
+| `/wms` (`/api/wms`) | WMS 1.3.0: GetCapabilities, GetMap (PNG, JPEG; EPSG:4326, EPSG:3857, CRS:84, native CRS) |
+| `/wfs` (`/api/wfs`) | WFS 2.0: GetCapabilities, DescribeFeatureType, GetFeature (BBOX or FES BBOX filter, COUNT, STARTINDEX, RESULTTYPE=hits; GML 3.2 or GeoJSON). GetFeatureById (RESOURCEID) and stored queries are refused |
+| `/` and `/connect` | Connection details and layer list |
+| `/admin` | Manage the curated layer list (admins) |
+| `/api/whoami`, `/api/layers` | Signed-in user and scopes; layer list as JSON |
+| `/layer-extent/{name}` | A layer's extent in EPSG:4326 |
 
-- ✅ **Secure**: OAuth tokens are short-lived and validated by Databricks
-- ✅ **Per-user permissions**: UC Volume access controlled by user's permissions
-- ✅ **No stored credentials**: No PATs in config files
-- ✅ **Standard WMS**: GIS clients work with standard WMS protocol
-- ✅ **Audit trail**: Databricks logs show who accessed what
+Without a token, `/api/...` paths return **401**; other paths redirect to the Databricks sign-in page (what browsers expect).
 
-### Limitations (Release 1.0)
+## Install in your workspace (Databricks Asset Bundle)
 
-- ❌ **Requires local proxy**: Each user needs to run the proxy on their machine
-- ❌ **Token expiration**: OAuth tokens expire (~1 hour), requiring refresh
-- ❌ **Not fully automated**: Users must manually copy token from browser
-- ❌ **Large files**: Very large COGs (700MB+) may timeout for full-extent requests
+The short version is below. For every step with what you should see after it, follow [Getting started](docs/getting-started.md).
 
-### Release 2.0 Roadmap: Direct OAuth
-
-QGIS supports OAuth authentication. The next release will enable direct QGIS-to-Databricks connection:
-
-**Planned improvements:**
-- 🔜 Configure QGIS OAuth to authenticate directly with Databricks
-- 🔜 Eliminate the need for local proxy
-- 🔜 Automatic token refresh within QGIS
-- 🔜 Simplified user experience
-
-## Files
-
-| File | Description |
-|------|-------------|
-| `app.py` | FastAPI WMS server (runs on Databricks Apps) |
-| `app.yaml` | Databricks App deployment configuration |
-| `local_proxy.py` | Local proxy for QGIS OAuth bridging |
-| `layers.json` | Layer configuration (auto-managed via admin UI) |
-| `requirements.txt` | Python dependencies |
-
-## Databricks App Configuration
-
-### 1. Create the App
+You need a recent [Databricks CLI](https://docs.databricks.com/aws/en/dev-tools/cli/install) (tested with v1.19), a SQL warehouse (serverless recommended), and an existing catalog and schema where you can create a Volume.
 
 ```bash
-databricks apps create wms-server
+git clone https://github.com/danny-db/databricks-ogc-services.git
+cd databricks-ogc-services
+databricks auth login --host https://<workspace-host>
+
+# 1. Deploy: creates the config Volume and the app, with everything wired up
+databricks bundle deploy -t prod \
+  --var warehouse_id=<warehouse-id> \
+  --var catalog=<catalog> --var schema=<schema> \
+  --var admin_emails=you@example.com
+
+# 2. Start it
+databricks bundle run ogc_services -t prod \
+  --var warehouse_id=<warehouse-id> --var catalog=<catalog> --var schema=<schema> --var admin_emails=you@example.com
 ```
 
-### 2. Deploy the Code
+The second command prints the app's URL. Open it, sign in, and go to **Manage layers** to publish your first raster (a COG in a Volume) or feature layer (a table or SELECT query).
 
-```bash
-databricks apps deploy wms-server --source-code-path /path/to/this/repo
-```
+| Variable | What | Default |
+|---|---|---|
+| `warehouse_id` | SQL warehouse for WFS queries (*SQL Warehouses → your warehouse → Connection details*, the last part of the HTTP path) | required |
+| `catalog`, `schema` | Where the bundle creates the `ogc_services_config` Volume (both must exist) | required |
+| `app_name` | App name (lowercase, numbers, hyphens; max 30 characters) | `ogc-services` |
+| `admin_emails` | Who can change layers (comma separated). Set at least one: with none, layers can't be changed in the app | empty |
 
-### 3. Configure App Settings
+**What the bundle sets up** (see `databricks.yml`):
 
-In Databricks Workspace → **Apps** → Your App → **Settings**:
+- a Volume `<catalog>.<schema>.ogc_services_config` that holds the curated layer list, so changes survive restarts and redeploys
+- the app, with **user authorisation** scopes `sql` and `files.files`: every request runs with the signed-in user's own permissions
+- app resources: the SQL warehouse (*Can use*) and read/write on the config Volume for the app's service principal
 
-#### User Authorization (Required)
-- **Enable** User Authorization
-- This enables OAuth at the gateway level
+Tip: put the variables in `databricks.yml` under `targets.prod.variables` (or a `.databricks/bundle/prod/variable-overrides.json`) so you don't have to repeat them. Use `-t dev` to try it out first; `databricks bundle destroy -t dev` removes it again.
 
-#### App Service Principal Scopes (Required)
-Add scope: `files.files`
-- This allows the app to access UC Volumes on behalf of users
+### Give users access
 
-### 4. Verify Deployment
+- **Can use** on the app (*Compute → Apps → your app → Permissions*)
+- **Can use** on the SQL warehouse
+- The usual Unity Catalog grants on the tables they should see (`USE CATALOG`, `USE SCHEMA`, `SELECT`) and `READ VOLUME` on Volumes holding rasters
 
-Check app status:
-```bash
-databricks apps get wms-server
-```
+Users only ever see data they can already read.
 
-View logs:
-```bash
-databricks apps logs wms-server
-```
+### Updating
 
-## Running the Local Proxy
+Pull the latest code and run `databricks bundle deploy` and `databricks bundle run ogc_services` again (with the same variables). If you change the app's user authorisation scopes, **stop and start the app** afterwards (`databricks apps stop <name>` then `databricks apps start <name>`): a scope change reaches users' tokens only after a restart.
 
-### 1. Install Dependencies
+### Let QGIS users sign in without the plugin (optional)
 
-```bash
-pip install fastapi uvicorn requests
-```
+The QGIS plugin signs users in by itself. QGIS's own OAuth2 sign-in (for users without the plugin, see [docs/connect-qgis.md](docs/connect-qgis.md#manual-setup-without-the-plugin)) needs an OAuth app connection that an **account admin** registers once: account console → **Settings → App connections → Add connection**, redirect URL `http://localhost:8020/` (with the slash), scope **All APIs**, no client secret. Share its client ID with your users. ArcGIS Pro needs a similar app connection with its own redirect URL ([docs/connect-arcgis.md](docs/connect-arcgis.md)).
 
-### 2. Start the Proxy
+### Without a bundle (manual)
 
-```bash
-python local_proxy.py
-```
+1. `databricks apps create <name>`, then in the app's settings: **User authorisation** scopes `sql` and `files.files`, a **SQL warehouse** resource with key `sql-warehouse` (*Can use*), and a **Volume** resource for the layer list (read and write).
+2. Edit `app.yaml`: set `LAYERS_CONFIG_PATH` to a file in that Volume and `ADMIN_EMAILS`.
+3. `databricks sync . /Workspace/Users/<you>/<name>` and `databricks apps deploy <name> --source-code-path /Workspace/Users/<you>/<name>`.
+4. Stop and start the app so the scopes take effect.
 
-The proxy will:
-- Start on `http://localhost:8080`
-- Open a browser for token setup
-- Show status at the home page
+## Layers
 
-### 3. Set Your OAuth Token
-
-1. Visit `http://localhost:8080` in your browser
-2. Click the link to open Databricks App admin page
-3. Open browser DevTools (F12 or Cmd+Option+I)
-4. Go to **Network** tab → Refresh the page
-5. Click any request → **Headers** → find `x-forwarded-access-token`
-6. Copy the full token value
-7. Paste into the proxy web UI → Click "Set Token"
-
-### 4. Token Refresh
-
-OAuth tokens expire after ~1 hour. To refresh:
-1. Clear browser cookies for Databricks
-2. Visit the admin page again (re-login)
-3. Copy new token from DevTools
-4. Update in proxy UI
-
-## Connecting QGIS
-
-### 1. Prerequisites
-
-- Local proxy running on `http://localhost:8080`
-- OAuth token set in proxy
-
-### 2. Add WMS Connection
-
-1. **Layer** → **Add Layer** → **Add WMS/WMTS Layer**
-2. Click **New** to create connection:
-   - **Name**: `Databricks WMS`
-   - **URL**: `http://localhost:8080/wms`
-   - **Authentication**: None (proxy handles it)
-3. Expand **Options**:
-   - **Tile size**: `256` (recommended for large layers)
-4. Click **OK**
-
-### 3. Add Layers
-
-1. Click **Connect**
-2. Select your layer(s)
-3. Click **Add**
-
-### 4. Tips for Large Layers
-
-- **Zoom in first** before adding large layers
-- **Set Tile size to 256** for better performance
-- **Use scale-dependent visibility** to prevent full-extent requests
-- Large COGs should have **overviews/pyramids** for best performance
-
-## Admin UI
-
-The WMS server includes a web-based admin UI for managing layers:
-
-1. Start local proxy
-2. Visit `http://localhost:8080/admin`
-3. Add layers by specifying UC Volume paths
-4. Changes are saved to `layers.json`
-
-## API Endpoints
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /wms` | WMS endpoint (GetCapabilities, GetMap) |
-| `GET /admin` | Layer management UI |
-| `GET /admin/layers` | List layers (JSON) |
-| `POST /admin/layers` | Add a layer |
-| `POST /admin/layers/{name}/delete` | Delete a layer |
-| `GET /layer-extent/{name}` | Get layer bounds |
-| `GET /health` | Health check |
-| `GET /debug` | Debug info |
-
-## Layer Configuration
-
-Layers can be configured via:
-
-1. **Admin UI** (recommended) - `http://localhost:8080/admin`
-2. **layers.json** file - manually edit
-
-### Layer Schema
+Layers are a curated list, managed at `/admin` and stored in the `LAYERS_CONFIG_PATH` file. A fresh install starts empty; `examples/layers.fevm-demo.json` shows a full example:
 
 ```json
 {
-  "name": "my_layer",
-  "title": "My GeoTIFF Layer",
-  "path": "/Volumes/catalog/schema/volume/file.tif",
-  "crs": "EPSG:4326",
-  "bbox": [-180, -90, 180, 90],
-  "supported_crs": ["EPSG:4326", "EPSG:3857"],
-  "bands": [1, 2, 3]
+  "rasters": [
+    {"name": "landcover_2024", "title": "Land cover 2024", "path": "/Volumes/cat/sch/vol/landcover.tif"}
+  ],
+  "features": [
+    {"name": "parcels", "title": "Parcels", "table": "cat.sch.parcels", "geometry_column": "geom", "id_column": "parcel_id"},
+    {"name": "fatal_crashes", "title": "Fatal crashes", "geometry_column": "geom", "id_column": "ACCIDENT_NO",
+     "sql": "SELECT ACCIDENT_NO, SEVERITY, ST_POINT(LONGITUDE, LATITUDE, 4326) AS geom FROM cat.sch.crashes WHERE FATALITY > 0"}
+  ]
 }
 ```
 
-- `crs` and `bbox` are auto-detected if not specified
-- `supported_crs` defaults to native CRS + EPSG:4326 + EPSG:3857
-- `bands` defaults to [1,2,3] for RGB or [1] for single-band
+- **Rasters:** a COG with overviews (`gdaladdo` or `gdal_translate -of COG`) keeps zoomed-out maps fast. CRS and extent are read from the file.
+- **Feature layers:** a table, or **one read-only SELECT** (anything else is refused, because it runs as every viewer). Geometry is a `GEOMETRY`/`GEOGRAPHY` column in EPSG:4326. `id_column` gives stable feature IDs and enables paging. `max_features` caps a request (default 10,000).
 
-## Supported Features
+## Tests
 
-### WMS 1.3.0
-- ✅ GetCapabilities
-- ✅ GetMap
-- ❌ GetFeatureInfo (not implemented)
+```bash
+pip install -r requirements.txt pytest
+pytest tests/test_offline.py                        # parsing, GML, SQL guard (no network)
+APP_URL=https://<app-url> pytest tests/test_live.py  # the deployed app, incl. GDAL clients
+```
 
-### Image Formats
-- ✅ PNG (with transparency)
-- ✅ JPEG
+## Release notes
 
-### Coordinate Reference Systems
-- ✅ EPSG:4326 (WGS84)
-- ✅ EPSG:3857 (Web Mercator)
-- ✅ CRS:84 (WGS84 lon/lat order)
-- ✅ Native CRS of each layer
-- ✅ On-the-fly reprojection
-
-### Data Formats
-- ✅ Cloud Optimized GeoTIFFs (COGs)
-- ✅ Regular GeoTIFFs
-- ✅ Multi-band imagery
-- ✅ Single-band rasters
-
-## Performance Considerations
-
-### For Large COGs (100MB+)
-
-1. **Use COGs with overviews**:
-   ```bash
-   gdaladdo -r average input.tif 2 4 8 16 32
-   ```
-
-2. **Request smaller areas** - Avoid full-extent requests
-
-3. **Use tile size 256** in QGIS connection settings
-
-4. **Zoom in before adding** large layers
-
-### Server Optimizations
-
-- Automatic overview level selection for zoomed-out views
-- GDAL HTTP caching enabled
-- HTTP/2 multiplexing for parallel requests
-
-## Troubleshooting
-
-### "OAuth redirect" when using curl directly
-
-This is expected. Databricks Apps requires OAuth - use the local proxy.
-
-### Token expired
-
-Refresh your OAuth token (see "Token Refresh" section).
-
-### Large layer times out
-
-- Zoom into a smaller area
-- Set tile size to 256 in QGIS
-- Ensure COG has overviews
-
-### Black rectangle in QGIS
-
-The server applies contrast stretching (2nd-98th percentile). If data still appears black:
-- Check the layer's value range
-- Try different bands
-
-### QGIS shows white/blank
-
-- Check proxy logs for actual tile requests
-- Ensure project CRS matches layer CRS
-- Try "Zoom to Layer Extent"
+| Release | What |
+|---|---|
+| **2.0** | WFS 2.0 for Unity Catalog tables; no proxy: clients send their own Databricks OAuth token; layer list kept in a Volume; correct public URLs in capabilities; overview selection fixed for rasters in projected CRSs; JPEG with `TRANSPARENT=TRUE` fixed |
+| 1.0 | WMS for COGs in Volumes, through a local proxy that injected a copied OAuth token |
 
 ## License
 

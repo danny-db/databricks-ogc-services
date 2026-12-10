@@ -1,473 +1,186 @@
-import base64
+"""Databricks OGC Services: WMS (rasters) and WFS (vector features) on Databricks Apps.
+
+Any GIS client connects straight to the app; there is no local proxy. Clients
+send ``Authorization: Bearer <Databricks OAuth token>`` (QGIS's built-in OAuth2
+sign-in, the QGIS Databricks plugin, ArcGIS, GDAL, scripts). The Apps gateway
+validates it and forwards the user's token, so every read runs as that user.
+
+Layers are a curated list: rasters (Cloud Optimised GeoTIFFs in UC Volumes) and
+feature layers (UC tables or SELECT queries). The list is kept in a UC Volume
+file (``LAYERS_CONFIG_PATH``) so admin changes survive restarts and redeploys.
+"""
+
+import html
 import io
 import json
 import os
 import re
-from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional, Tuple
+import threading
+from dataclasses import asdict
+from typing import Dict, Optional
 
-import numpy as np
-import rasterio
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
-from PIL import Image
-from pydantic import BaseModel
-from rasterio.enums import Resampling
-from rasterio.transform import from_bounds
-from rasterio.vrt import WarpedVRT
-from rasterio.warp import transform_bounds
-from xml.etree import ElementTree as ET
 
-APP_TITLE = "Databricks WMS Server"
-WMS_VERSION = "1.3.0"
+import wfs
+import wms
+from ows_common import public_base_url, user_email, user_token, workspace_host
 
-# If WMS_PAT/WMS_PATS is set, validate tokens against this list
-# If not set, accept any token (for OBO mode with User Authorization enabled)
-VALIDATE_PATS = bool(os.environ.get("WMS_PAT") or os.environ.get("WMS_PATS"))
+APP_TITLE = "Databricks OGC Services"
+BUNDLED_CONFIG = os.path.join(os.path.dirname(__file__), "layers.json")
+LAYERS_CONFIG_PATH = os.environ.get("LAYERS_CONFIG_PATH", "").strip()   # e.g. /Volumes/cat/sch/vol/layers.json
+ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()}
 
-DEFAULT_ALLOWED_FORMATS = {
-    "image/png": "PNG",
-    "image/jpeg": "JPEG",
-    "image/jpg": "JPEG",
-}
+rasters: Dict[str, wms.LayerConfig] = {}
+features: Dict[str, wfs.FeatureLayer] = {}
+_config_lock = threading.Lock()
 
 
-@dataclass
-class LayerConfig:
-    name: str
-    title: str
-    path: str
-    crs: Optional[str] = None
-    bbox: Optional[List[float]] = None
-    styles: List[str] = field(default_factory=list)
-    supported_crs: Optional[List[str]] = None
-    bands: Optional[List[int]] = None
+# ---------------------------------------------------------------------------
+# Curated layer list (UC Volume file, with the bundled layers.json as the seed)
+# ---------------------------------------------------------------------------
+
+def _parse_config(data) -> None:
+    raw_rasters = data if isinstance(data, list) else data.get("rasters", [])   # v1 files were a plain list
+    raw_features = [] if isinstance(data, list) else data.get("features", [])
+    rasters.clear(); features.clear()
+    for item in raw_rasters:
+        layer = wms.LayerConfig(**item)
+        rasters[layer.name] = layer
+    for item in raw_features:
+        layer = wfs.FeatureLayer(**item)
+        features[layer.name] = layer
 
 
-def get_layers_config_path() -> str:
-    return os.path.join(os.path.dirname(__file__), "layers.json")
+def _config_json() -> str:
+    def clean(d):
+        return {k: v for k, v in d.items() if v not in (None, [], "")}
+    return json.dumps({"rasters": [clean(asdict(r)) for r in rasters.values()],
+                       "features": [clean(asdict(f)) for f in features.values()]}, indent=2)
 
 
-def load_layers_from_env_or_file() -> Dict[str, LayerConfig]:
-    raw = os.environ.get("WMS_LAYERS_JSON")
-    if raw:
-        data = json.loads(raw)
-    else:
-        config_path = get_layers_config_path()
+def _workspace_client():
+    from databricks.sdk import WorkspaceClient
+    return WorkspaceClient()        # the app's own service principal (set up by Databricks Apps)
+
+
+def load_config() -> str:
+    """Load the layer list from the UC Volume file, falling back to the bundled seed."""
+    if LAYERS_CONFIG_PATH:
         try:
-            with open(config_path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-        except FileNotFoundError:
-            data = []
-    layers = {}
-    for item in data:
-        layer = LayerConfig(**item)
-        layers[layer.name] = layer
-    return layers
+            raw = _workspace_client().files.download(LAYERS_CONFIG_PATH).contents.read()
+            _parse_config(json.loads(raw))
+            return f"volume:{LAYERS_CONFIG_PATH}"
+        except Exception as exc:
+            print(f"[config] could not read {LAYERS_CONFIG_PATH} ({exc}); using the bundled layers.json")
+    with open(BUNDLED_CONFIG, encoding="utf-8") as handle:
+        _parse_config(json.load(handle))
+    return "bundled"
 
 
-def save_layers_to_file(layers: Dict[str, LayerConfig]) -> None:
-    config_path = get_layers_config_path()
-    data = []
-    for layer in layers.values():
-        layer_dict = asdict(layer)
-        layer_dict = {k: v for k, v in layer_dict.items() if v is not None and v != []}
-        data.append(layer_dict)
-    with open(config_path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2)
+def save_config() -> str:
+    body = _config_json()
+    if LAYERS_CONFIG_PATH:
+        _workspace_client().files.upload(LAYERS_CONFIG_PATH, io.BytesIO(body.encode("utf-8")), overwrite=True)
+        return LAYERS_CONFIG_PATH
+    with open(BUNDLED_CONFIG, "w", encoding="utf-8") as handle:   # local dev only: not persistent on Apps
+        handle.write(body)
+    return "layers.json"
 
 
-class LayerInput(BaseModel):
-    name: str
-    title: str
-    path: str
-    crs: Optional[str] = None
-    supported_crs: Optional[str] = None
-    bands: Optional[str] = None
+CONFIG_SOURCE = load_config()
 
 
-def get_user_token(request: Request) -> tuple[Optional[str], str]:
-    """
-    Extract user's token and return (token, source).
-    Source is: 'query', 'bearer', 'basic', 'oauth', or 'none'
-    """
-    # Priority 1: Query param (explicit override - for testing/QGIS)
-    query_token = request.query_params.get("token", "")
-    if query_token:
-        return query_token, "query"
-    
-    # Priority 2: Authorization header (Bearer or Basic - for QGIS/curl)
-    auth_header = request.headers.get("authorization", "")
-    if auth_header.lower().startswith("bearer "):
-        return auth_header[7:].strip(), "bearer"
-    elif auth_header.lower().startswith("basic "):
-        try:
-            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
-            return decoded.split(":", 1)[0], "basic"
-        except Exception:
-            pass
-    
-    # Priority 3: OAuth token from Databricks Apps (browser access)
-    oauth_token = request.headers.get("x-forwarded-access-token", "")
-    if oauth_token:
-        return oauth_token, "oauth"
-    
-    return "", "none"
+# ---------------------------------------------------------------------------
+# Auth helpers
+# ---------------------------------------------------------------------------
 
-
-def is_jwt_token(token: str) -> bool:
-    """Check if token looks like a JWT (starts with eyJ which is base64 for '{"')."""
-    return token.startswith("eyJ") and len(token) > 100
-
-
-def ensure_auth(request: Request) -> str:
-    """
-    Extract and validate user's token.
-    
-    Accepts tokens from multiple sources (in order of priority):
-    1. ?token= query parameter
-    2. Authorization: Bearer header
-    3. Authorization: Basic header (username = token, for QGIS)
-    4. x-forwarded-access-token header (Databricks OAuth - browser access)
-    
-    Validation logic:
-    - OAuth tokens (from gateway): Always accepted
-    - JWT tokens (from any source): Always accepted (came from OAuth flow)
-    - PAT tokens: Validated against WMS_PAT if set
-    """
-    token, source = get_user_token(request)
-    
-    if not token:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required. Use Basic auth (username=PAT), Bearer token, or ?token= parameter."
-        )
-    
-    # OAuth tokens from Databricks gateway are pre-authenticated - always accept
-    if source == "oauth":
-        return token
-    
-    # JWT tokens (even from query param) are from OAuth flow - always accept
-    # This handles the case where OAuth token is passed through form submissions
-    if is_jwt_token(token):
-        return token
-    
-    # For PAT tokens, validate against WMS_PAT if configured
-    if VALIDATE_PATS:
-        allowed_raw = os.environ.get("WMS_PATS") or os.environ.get("WMS_PAT") or ""
-        allowed = {t.strip() for t in allowed_raw.split(",") if t.strip()}
-        if token not in allowed:
-            raise HTTPException(status_code=401, detail="Invalid token")
-    
+def require_admin(request: Request) -> str:
+    token = user_token(request)
+    if not ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="No admins are set for this app: redeploy it with "
+                                                    "admin_emails (ADMIN_EMAILS) to manage layers.")
+    if (user_email(request) or "").lower() not in ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="Only the app's admins can change layers.")
     return token
 
 
-def get_workspace_url() -> str:
-    """Get Databricks workspace URL from environment."""
-    # Databricks Apps set DATABRICKS_HOST
-    host = os.environ.get("DATABRICKS_HOST", "")
-    if host:
-        if not host.startswith("https://"):
-            host = f"https://{host}"
-        return host.rstrip("/")
-    # Fallback for local dev
-    return os.environ.get("WMS_WORKSPACE_URL", "").rstrip("/")
+_SQL_START = re.compile(r"^\s*(\(\s*)*(select|with)\b", re.IGNORECASE)
+_SQL_WRITE = re.compile(r"\b(insert|update|delete|merge|drop|create|alter|truncate|grant|revoke|copy|call|optimize|vacuum)\b",
+                        re.IGNORECASE)
+_SQL_SIDE_EFFECT = re.compile(r"\bhttp_request\s*\(", re.IGNORECASE)   # would fire as every viewer, on every pan
+_SQL_REFUSED = "A SQL layer must be one read-only SELECT (or WITH ... SELECT)."
 
 
-def volume_path_to_url(path: str) -> str:
-    """Convert /Volumes/catalog/schema/volume/file.tif to Databricks Files API URL."""
-    # Match /Volumes/catalog/schema/volume/path/to/file
-    match = re.match(r"^/Volumes/(.+)$", path)
-    if match:
-        workspace_url = get_workspace_url()
-        if workspace_url:
-            return f"{workspace_url}/api/2.0/fs/files/Volumes/{match.group(1)}"
-    return path
-
-
-def get_gdal_env_for_token(token: str) -> dict:
-    """Get GDAL environment variables for HTTP access with token."""
-    return {
-        "GDAL_HTTP_HEADERS": f"Authorization: Bearer {token}",
-        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-        "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff,.TIF,.TIFF",
-        "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": "YES",
-        "GDAL_HTTP_MULTIPLEX": "YES",
-        "GDAL_HTTP_VERSION": "2",
-        # Enable overview usage
-        "GDAL_FORCE_CACHING": "YES",
-        "VSI_CACHE": "TRUE",
-        "VSI_CACHE_SIZE": "100000000",  # 100MB cache
-    }
-
-
-def get_raster_path_and_env(path: str, token: Optional[str] = None) -> tuple[str, Optional[dict]]:
-    """
-    Get the path to open and optional GDAL env config.
-    
-    Returns: (path_to_open, gdal_env_dict or None)
-    - For direct access: (original_path, None)
-    - For HTTP access: (/vsicurl/url, gdal_env_dict)
-    """
-    # Method 1: Try direct file access first (works in Databricks runtime)
-    if path.startswith("/Volumes/"):
-        try:
-            # Test if direct access works
-            with rasterio.open(path) as test:
-                pass
-            return path, None
-        except Exception:
-            pass  # Direct access failed, try HTTP API
-    
-    # Method 2: Use HTTP API with token
-    url = volume_path_to_url(path)
-    
-    if url.startswith("https://") and token:
-        gdal_env = get_gdal_env_for_token(token)
-        return f"/vsicurl/{url}", gdal_env
-    else:
-        return path, None
-
-
-def wms_error(code: str, message: str, http_status: int = 400) -> Response:
-    root = ET.Element("ServiceExceptionReport", version=WMS_VERSION)
-    exc = ET.SubElement(root, "ServiceException", code=code)
-    exc.text = message
-    xml_body = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-    return Response(content=xml_body, media_type="application/xml", status_code=http_status)
-
-
-def parse_bbox(raw: str, crs: str) -> Tuple[float, float, float, float]:
-    """
-    Parse BBOX parameter according to WMS 1.3.0 spec.
-    
-    For EPSG:4326 in WMS 1.3.0, the axis order is latitude,longitude (Y,X).
-    However, many clients (including QGIS) send longitude,latitude (X,Y).
-    
-    This function detects the order by checking if the first value is a valid latitude.
-    """
-    parts = [float(p) for p in raw.split(",")]
-    if len(parts) != 4:
-        raise ValueError("BBOX must have 4 comma-separated values")
-    
-    # For EPSG:4326, detect if bbox is in lon,lat (X,Y) or lat,lon (Y,X) order
-    if crs.upper() == "EPSG:4326":
-        # If first value is outside valid latitude range (-90 to 90), assume lon,lat order
-        if abs(parts[0]) > 90:
-            # Client sent lon,lat order (common but non-standard for WMS 1.3.0)
-            minx, miny, maxx, maxy = parts[0], parts[1], parts[2], parts[3]
+def _sql_code(sql_text: str):
+    """The SQL with string literals and backtick names blanked and comments removed, so the checks
+    see only code; plus, for each kept character, its index in sql_text. Raises ValueError on an
+    unterminated string, name or comment."""
+    out, pos, i, n = [], [], 0, len(sql_text)
+    while i < n:
+        ch, nxt = sql_text[i], sql_text[i + 1:i + 2]
+        if ch in "'\"`":
+            raw = (ch != "`" and i > 0 and sql_text[i - 1] in "rR"
+                   and (i < 2 or not (sql_text[i - 2].isalnum() or sql_text[i - 2] == "_")))
+            end = i + 1
+            while end < n:
+                if sql_text[end] == "\\" and ch != "`" and not raw:
+                    end += 2
+                elif sql_text[end] == ch and sql_text[end + 1:end + 2] == ch:   # '' or `` inside
+                    end += 2
+                elif sql_text[end] == ch:
+                    break
+                else:
+                    end += 1
+            if end >= n:
+                raise ValueError("unterminated quote")
+            out.append(" x "); pos += [i, i, i]
+            i = end + 1
+        elif ch == "-" and nxt == "-":
+            end = sql_text.find("\n", i)
+            i = n if end < 0 else end
+        elif ch == "/" and nxt == "*":
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if sql_text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif sql_text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            if depth:
+                raise ValueError("unterminated comment")
         else:
-            # Client sent lat,lon order (correct for WMS 1.3.0 EPSG:4326)
-            # Swap to internal lon,lat representation
-            minx, miny, maxx, maxy = parts[1], parts[0], parts[3], parts[2]
-    else:
-        # For other CRS, use standard X,Y order
-        minx, miny, maxx, maxy = parts
-    
-    return minx, miny, maxx, maxy
+            out.append(ch); pos.append(i)
+            i += 1
+    return "".join(out), pos
 
 
-def get_layer_metadata(layer: LayerConfig, token: Optional[str] = None) -> LayerConfig:
-    if layer.crs and layer.bbox:
-        return layer
-    
-    file_path, gdal_env = get_raster_path_and_env(layer.path, token)
-    
+def validate_select(sql_text: str) -> str:
+    """A curated SQL layer must be a single read-only SELECT: it runs as every viewer.
+    Returns the SQL exactly as entered (one trailing semicolon dropped)."""
+    text = (sql_text or "").strip()
     try:
-        if gdal_env:
-            with rasterio.Env(**gdal_env):
-                with rasterio.open(file_path) as src:
-                    if not layer.crs and src.crs:
-                        layer.crs = src.crs.to_string()
-                    if not layer.bbox:
-                        bounds = src.bounds
-                        layer.bbox = [bounds.left, bounds.bottom, bounds.right, bounds.top]
-        else:
-            with rasterio.open(file_path) as src:
-                if not layer.crs and src.crs:
-                    layer.crs = src.crs.to_string()
-                if not layer.bbox:
-                    bounds = src.bounds
-                    layer.bbox = [bounds.left, bounds.bottom, bounds.right, bounds.top]
-    except Exception as e:
-        print(f"[WARNING] Failed to read metadata for {layer.path}: {e}")
-        # Set defaults if can't read
-        if not layer.crs:
-            layer.crs = "EPSG:4326"
-        if not layer.bbox:
-            layer.bbox = [-180, -90, 180, 90]
-    
-    return layer
+        code, pos = _sql_code(text)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=_SQL_REFUSED)
+    stripped = code.rstrip()
+    if stripped.endswith(";"):                # drop that semicolon only (not one inside a comment)
+        cut = pos[len(stripped) - 1]
+        text = (text[:cut] + text[cut + 1:]).strip()
+        code = stripped[:-1]
+    code = code.strip()
+    if (not code or ";" in code or not _SQL_START.match(code) or _SQL_WRITE.search(code)
+            or _SQL_SIDE_EFFECT.search(code)):
+        raise HTTPException(status_code=400, detail=_SQL_REFUSED)
+    return text
 
 
-def get_supported_crs(layer: LayerConfig, token: Optional[str] = None) -> List[str]:
-    if layer.supported_crs:
-        return layer.supported_crs
-    layer = get_layer_metadata(layer, token)
-    # Return native CRS plus common web CRS for reprojection support
-    crs_list = []
-    if layer.crs:
-        crs_list.append(layer.crs)
-    # Add common CRS that WarpedVRT can reproject to
-    for common_crs in ["EPSG:4326", "EPSG:3857", "CRS:84"]:
-        if common_crs not in crs_list:
-            crs_list.append(common_crs)
-    return crs_list
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
 
-
-def render_image(
-    data: np.ndarray,
-    mask: Optional[np.ndarray],
-    output_format: str,
-    transparent: bool,
-) -> bytes:
-    if data.ndim == 2:
-        data = data[np.newaxis, :, :]
-
-    bands = data.shape[0]
-    if bands not in (1, 3, 4):
-        raise ValueError("Only 1, 3, or 4 bands are supported")
-
-    # Apply contrast stretching for better visualization
-    data = data.astype(np.float32)
-    
-    # Use 2nd and 98th percentile for robust contrast stretching
-    vmin = np.nanpercentile(data, 2)
-    vmax = np.nanpercentile(data, 98)
-    
-    if vmax == vmin:
-        vmax = vmin + 1.0
-    
-    # Scale to 0-255 range
-    scaled = (data - vmin) / (vmax - vmin)
-    scaled = np.clip(scaled * 255.0, 0, 255).astype(np.uint8)
-
-    if bands == 1:
-        img_array = scaled[0]
-        mode = "L"
-    else:
-        img_array = np.transpose(scaled[:3], (1, 2, 0))
-        mode = "RGB"
-
-    if transparent:
-        if mask is None:
-            alpha = np.full(img_array.shape[:2], 255, dtype=np.uint8)
-        else:
-            alpha = np.where(mask, 0, 255).astype(np.uint8)
-        if mode == "L":
-            img_array = np.stack([img_array, alpha], axis=-1)
-            mode = "LA"
-        else:
-            img_array = np.dstack([img_array, alpha])
-            mode = "RGBA"
-
-    image = Image.fromarray(img_array, mode=mode)
-    output = io.BytesIO()
-    image.save(output, format=output_format)
-    return output.getvalue()
-
-
-def build_capabilities_xml(request: Request, layers: Dict[str, LayerConfig], token: Optional[str] = None) -> bytes:
-    ns_wms = "http://www.opengis.net/wms"
-    ns_xlink = "http://www.w3.org/1999/xlink"
-    ET.register_namespace("", ns_wms)
-    ET.register_namespace("xlink", ns_xlink)
-
-    root = ET.Element(
-        "WMS_Capabilities",
-        attrib={"version": WMS_VERSION},
-    )
-    service = ET.SubElement(root, "Service")
-    ET.SubElement(service, "Name").text = "WMS"
-    ET.SubElement(service, "Title").text = APP_TITLE
-    ET.SubElement(service, "Abstract").text = "Databricks-hosted WMS middleware for UC Volumes"
-
-    capability = ET.SubElement(root, "Capability")
-    request_el = ET.SubElement(capability, "Request")
-
-    get_map = ET.SubElement(request_el, "GetMap")
-    for fmt in DEFAULT_ALLOWED_FORMATS.keys():
-        ET.SubElement(get_map, "Format").text = fmt
-    dcp = ET.SubElement(get_map, "DCPType")
-    http = ET.SubElement(dcp, "HTTP")
-    get_el = ET.SubElement(http, "Get")
-    online_resource = ET.SubElement(
-        get_el,
-        "OnlineResource",
-        attrib={f"{{{ns_xlink}}}href": str(request.base_url) + "wms"},
-    )
-    online_resource.set("type", "simple")
-
-    get_caps = ET.SubElement(request_el, "GetCapabilities")
-    ET.SubElement(get_caps, "Format").text = "text/xml"
-    dcp_caps = ET.SubElement(get_caps, "DCPType")
-    http_caps = ET.SubElement(dcp_caps, "HTTP")
-    get_caps_el = ET.SubElement(http_caps, "Get")
-    online_resource_caps = ET.SubElement(
-        get_caps_el,
-        "OnlineResource",
-        attrib={f"{{{ns_xlink}}}href": str(request.base_url) + "wms"},
-    )
-    online_resource_caps.set("type", "simple")
-
-    root_layer = ET.SubElement(capability, "Layer")
-    ET.SubElement(root_layer, "Title").text = APP_TITLE
-
-    for layer in layers.values():
-        layer = get_layer_metadata(layer, token)
-        layer_el = ET.SubElement(root_layer, "Layer")
-        ET.SubElement(layer_el, "Name").text = layer.name
-        ET.SubElement(layer_el, "Title").text = layer.title
-
-        for crs in get_supported_crs(layer, token):
-            ET.SubElement(layer_el, "CRS").text = crs
-
-        if layer.bbox:
-            bbox = layer.bbox
-            if layer.crs:
-                ET.SubElement(
-                    layer_el,
-                    "BoundingBox",
-                    attrib={
-                        "CRS": layer.crs,
-                        "minx": str(bbox[0]),
-                        "miny": str(bbox[1]),
-                        "maxx": str(bbox[2]),
-                        "maxy": str(bbox[3]),
-                    },
-                )
-            if layer.crs and layer.crs.upper() != "EPSG:4326":
-                try:
-                    geo_bounds = transform_bounds(
-                        layer.crs,
-                        "EPSG:4326",
-                        bbox[0],
-                        bbox[1],
-                        bbox[2],
-                        bbox[3],
-                        densify_pts=21,
-                    )
-                    geo = ET.SubElement(layer_el, "EX_GeographicBoundingBox")
-                    ET.SubElement(geo, "westBoundLongitude").text = str(geo_bounds[0])
-                    ET.SubElement(geo, "southBoundLatitude").text = str(geo_bounds[1])
-                    ET.SubElement(geo, "eastBoundLongitude").text = str(geo_bounds[2])
-                    ET.SubElement(geo, "northBoundLatitude").text = str(geo_bounds[3])
-                except Exception:
-                    pass
-
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
-
-
-layers_registry: Dict[str, LayerConfig] = {}
-
-
-def create_app() -> FastAPI:
-    global layers_registry
-    layers_registry = load_layers_from_env_or_file()
-    return FastAPI(title=APP_TITLE)
-
-
-app = create_app()
+app = FastAPI(title=APP_TITLE)
 
 
 @app.get("/health")
@@ -475,739 +188,186 @@ def health() -> Dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/test-file-access")
-def test_file_access(request: Request, path: str = "/Volumes/danny_catalog/wms_dev/cogs/ga_ls_landcover_class_cyear_3_mosaic_2024--P1Y_level3.tif"):
-    """Test different file access methods and show raster properties."""
-    token, source = get_user_token(request)
-    results = {
-        "path": path,
-        "token_source": source,
-        "token_length": str(len(token)) if token else "0",
-    }
-    
-    # Test 1: Direct file access
+@app.get("/wms")
+@app.get("/api/wms")
+def wms_endpoint(request: Request, token: str = Depends(user_token)) -> Response:
+    return wms.handle(request, rasters, token)
+
+
+@app.get("/wfs")
+@app.get("/api/wfs")
+def wfs_endpoint(request: Request, token: str = Depends(user_token)) -> Response:
+    return wfs.handle(request, features, token)
+
+
+@app.get("/api/whoami")
+def whoami(request: Request, token: str = Depends(user_token)) -> Dict[str, Optional[str]]:
+    """Who the app sees, and the scopes on the forwarded token (never the token itself)."""
+    import base64
     try:
-        with rasterio.open(path) as src:
-            results["direct_access"] = f"SUCCESS - {src.count} bands, {src.width}x{src.height}"
-    except Exception as e:
-        results["direct_access"] = f"FAILED - {type(e).__name__}: {str(e)[:100]}"
-    
-    # Test 2: HTTP API access with detailed info
-    url = volume_path_to_url(path)
-    results["http_url"] = url
-    
-    if url.startswith("https://") and token:
-        try:
-            gdal_env = get_gdal_env_for_token(token)
-            with rasterio.Env(**gdal_env):
-                with rasterio.open(f"/vsicurl/{url}") as src:
-                    results["http_access"] = "SUCCESS"
-                    results["bands"] = src.count
-                    results["size"] = f"{src.width}x{src.height}"
-                    results["dtype"] = str(src.dtypes[0])
-                    results["crs"] = str(src.crs)
-                    results["nodata"] = str(src.nodata)
-                    
-                    # Read a small sample to check value range
-                    window = rasterio.windows.Window(0, 0, min(100, src.width), min(100, src.height))
-                    sample = src.read(1, window=window)
-                    valid_data = sample[sample != src.nodata] if src.nodata is not None else sample
-                    
-                    if len(valid_data) > 0:
-                        results["sample_min"] = float(np.nanmin(valid_data))
-                        results["sample_max"] = float(np.nanmax(valid_data))
-                        results["sample_mean"] = float(np.nanmean(valid_data))
-                        results["sample_unique_count"] = len(np.unique(valid_data))
-                    else:
-                        results["sample_info"] = "All NoData in sample"
-                    
-                    # Check for colormap
-                    try:
-                        cmap = src.colormap(1)
-                        results["has_colormap"] = "yes" if cmap else "no"
-                    except:
-                        results["has_colormap"] = "no"
-                        
-        except Exception as e:
-            results["http_access"] = f"FAILED - {type(e).__name__}: {str(e)[:100]}"
-    else:
-        results["http_access"] = "SKIPPED - no URL or token"
-    
-    return results
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        scopes = claims.get("scope")
+    except Exception:
+        scopes = None
+    return {"user": user_email(request), "workspace": workspace_host(), "token_scopes": scopes}
 
 
-@app.get("/debug")
-def debug_info(request: Request):
-    """Debug endpoint (no auth required) to check server configuration."""
-    # Check PAT configuration
-    pat_env = os.environ.get("WMS_PAT", "")
-    pats_env = os.environ.get("WMS_PATS", "")
-    
-    # Get token and source
-    token_from_request, token_source = get_user_token(request)
-    
-    # Check workspace URL configuration
-    workspace_url = get_workspace_url()
-    
-    # Example volume path conversion
-    example_path = "/Volumes/test/schema/vol/file.tif"
-    example_url = volume_path_to_url(example_path)
-    
-    # Check if provided token would match (only relevant for non-oauth)
-    allowed_raw = pats_env or pat_env or ""
-    allowed = {t.strip() for t in allowed_raw.split(",") if t.strip()}
-    would_be_validated = token_source not in ("oauth", "none")
-    would_pass = token_from_request in allowed if (would_be_validated and allowed) else True
-    
-    return {
-        "status": "running",
-        "databricks_host": os.environ.get("DATABRICKS_HOST", "(not set)"),
-        "workspace_url": workspace_url or "(empty)",
-        "example_volume_url": example_url,
-        "wms_pat_set": "yes" if pat_env else "no",
-        "token_provided": "yes" if token_from_request else "no",
-        "token_source": token_source,
-        "token_length": str(len(token_from_request)) if token_from_request else "0",
-        "token_first10": token_from_request[:10] if token_from_request else "(empty)",
-        "is_jwt": "yes" if is_jwt_token(token_from_request) else "no",
-    }
-
-
-ADMIN_HTML = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>WMS Admin - Layer Management</title>
-    <style>
-        :root {{
-            --bg: #0f1419;
-            --surface: #1a1f26;
-            --border: #2d3640;
-            --text: #e6edf3;
-            --text-muted: #8b949e;
-            --accent: #58a6ff;
-            --accent-hover: #79b8ff;
-            --danger: #f85149;
-            --success: #3fb950;
-        }}
-        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-        body {{
-            font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
-            background: var(--bg);
-            color: var(--text);
-            min-height: 100vh;
-            padding: 2rem;
-        }}
-        .container {{ max-width: 900px; margin: 0 auto; }}
-        h1 {{
-            font-size: 1.5rem;
-            font-weight: 600;
-            margin-bottom: 0.5rem;
-            color: var(--accent);
-        }}
-        .subtitle {{
-            color: var(--text-muted);
-            font-size: 0.875rem;
-            margin-bottom: 2rem;
-        }}
-        .card {{
-            background: var(--surface);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            padding: 1.5rem;
-            margin-bottom: 1.5rem;
-        }}
-        .card h2 {{
-            font-size: 1rem;
-            font-weight: 500;
-            margin-bottom: 1rem;
-            color: var(--text);
-        }}
-        .form-row {{
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 1rem;
-            margin-bottom: 1rem;
-        }}
-        .form-row.full {{ grid-template-columns: 1fr; }}
-        .form-group {{ display: flex; flex-direction: column; gap: 0.375rem; }}
-        label {{
-            font-size: 0.75rem;
-            color: var(--text-muted);
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-        }}
-        input[type="text"] {{
-            background: var(--bg);
-            border: 1px solid var(--border);
-            border-radius: 4px;
-            padding: 0.625rem 0.75rem;
-            color: var(--text);
-            font-family: inherit;
-            font-size: 0.875rem;
-            transition: border-color 0.15s;
-        }}
-        input[type="text"]:focus {{
-            outline: none;
-            border-color: var(--accent);
-        }}
-        input[type="text"]::placeholder {{ color: var(--text-muted); }}
-        .btn {{
-            display: inline-flex;
-            align-items: center;
-            gap: 0.5rem;
-            padding: 0.625rem 1rem;
-            border: none;
-            border-radius: 4px;
-            font-family: inherit;
-            font-size: 0.875rem;
-            font-weight: 500;
-            cursor: pointer;
-            transition: all 0.15s;
-        }}
-        .btn-primary {{
-            background: var(--accent);
-            color: var(--bg);
-        }}
-        .btn-primary:hover {{ background: var(--accent-hover); }}
-        .btn-danger {{
-            background: transparent;
-            color: var(--danger);
-            border: 1px solid var(--danger);
-            padding: 0.375rem 0.75rem;
-            font-size: 0.75rem;
-        }}
-        .btn-danger:hover {{ background: var(--danger); color: white; }}
-        .layers-list {{ display: flex; flex-direction: column; gap: 0.75rem; }}
-        .layer-item {{
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 1rem;
-            background: var(--bg);
-            border: 1px solid var(--border);
-            border-radius: 6px;
-        }}
-        .layer-info {{ flex: 1; }}
-        .layer-name {{
-            font-weight: 600;
-            color: var(--text);
-            margin-bottom: 0.25rem;
-        }}
-        .layer-path {{
-            font-size: 0.75rem;
-            color: var(--text-muted);
-            word-break: break-all;
-        }}
-        .layer-meta {{
-            font-size: 0.75rem;
-            color: var(--accent);
-            margin-top: 0.25rem;
-        }}
-        .empty-state {{
-            text-align: center;
-            padding: 2rem;
-            color: var(--text-muted);
-        }}
-        .message {{
-            padding: 0.75rem 1rem;
-            border-radius: 4px;
-            margin-bottom: 1rem;
-            font-size: 0.875rem;
-        }}
-        .message.success {{ background: rgba(63, 185, 80, 0.15); color: var(--success); }}
-        .message.error {{ background: rgba(248, 81, 73, 0.15); color: var(--danger); }}
-        .hint {{
-            font-size: 0.75rem;
-            color: var(--text-muted);
-            margin-top: 0.25rem;
-        }}
-        .wms-url {{
-            background: var(--bg);
-            padding: 0.75rem 1rem;
-            border-radius: 4px;
-            font-size: 0.875rem;
-            word-break: break-all;
-            border: 1px solid var(--border);
-        }}
-        .wms-url code {{ color: var(--accent); }}
-        .token-section {{
-            background: var(--bg);
-            border: 1px solid var(--border);
-            border-radius: 4px;
-            padding: 0.75rem 1rem;
-        }}
-        .token-header {{
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 0.5rem;
-        }}
-        .token-header span {{
-            font-size: 0.75rem;
-            color: var(--text-muted);
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-        }}
-        .token-display {{
-            display: flex;
-            gap: 0.5rem;
-            align-items: center;
-        }}
-        .token-value {{
-            flex: 1;
-            font-family: monospace;
-            font-size: 0.75rem;
-            color: var(--text-muted);
-            background: var(--surface);
-            padding: 0.5rem;
-            border-radius: 4px;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }}
-        .token-value.revealed {{
-            white-space: normal;
-            word-break: break-all;
-        }}
-        .btn-small {{
-            padding: 0.375rem 0.625rem;
-            font-size: 0.75rem;
-            background: var(--surface);
-            color: var(--text);
-            border: 1px solid var(--border);
-            border-radius: 4px;
-            cursor: pointer;
-            transition: all 0.15s;
-        }}
-        .btn-small:hover {{
-            background: var(--border);
-        }}
-        .btn-small.copied {{
-            background: var(--success);
-            color: white;
-            border-color: var(--success);
-        }}
-    </style>
-</head>
-<body>
-    <div class="container">
-        <h1>&#x1F5FA; WMS Layer Manager</h1>
-        <p class="subtitle">Manage your Cloud Optimized GeoTIFF layers</p>
-        
-        {message}
-        
-        <div class="card">
-            <h2>WMS Endpoint</h2>
-            <div class="wms-url">
-                <code>http://localhost:8080/wms</code>
-            </div>
-            <p class="hint" style="margin-top: 0.5rem;">Connect QGIS to the local proxy URL above (requires local_proxy.py running)</p>
-        </div>
-        
-        <div class="card">
-            <h2>Your Access Token (for QGIS/curl)</h2>
-            <p class="hint" style="margin-bottom: 0.75rem;">Use this token for Basic auth (username) or Bearer header when connecting from QGIS or curl.</p>
-            <div class="token-section">
-                <div class="token-display">
-                    <div class="token-value" id="tokenDisplay">{token_masked}</div>
-                    <button type="button" class="btn-small" id="revealBtn" onclick="toggleReveal()">Show</button>
-                    <button type="button" class="btn-small" id="copyBtn" onclick="copyToken()">Copy</button>
-                </div>
-            </div>
-            <input type="hidden" id="tokenFull" value="{token}">
-        </div>
-        
-        <div class="card">
-            <h2>Add New Layer</h2>
-            <form method="POST" action="/admin/layers?token={token}">
-                <input type="hidden" name="token" value="{token}">
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="name">Layer Name</label>
-                        <input type="text" id="name" name="name" placeholder="my_layer" required>
-                        <span class="hint">Unique identifier (no spaces)</span>
-                    </div>
-                    <div class="form-group">
-                        <label for="title">Display Title</label>
-                        <input type="text" id="title" name="title" placeholder="My GeoTIFF Layer" required>
-                    </div>
-                </div>
-                <div class="form-row full">
-                    <div class="form-group">
-                        <label for="path">UC Volume Path</label>
-                        <input type="text" id="path" name="path" placeholder="/Volumes/catalog/schema/volume/file.tif" required>
-                        <span class="hint">Full path to COG in Unity Catalog Volume</span>
-                    </div>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="crs">CRS (optional)</label>
-                        <input type="text" id="crs" name="crs" placeholder="EPSG:4326">
-                        <span class="hint">Leave empty to auto-detect</span>
-                    </div>
-                    <div class="form-group">
-                        <label for="bands">Bands (optional)</label>
-                        <input type="text" id="bands" name="bands" placeholder="1,2,3">
-                        <span class="hint">Comma-separated band indices</span>
-                    </div>
-                </div>
-                <div class="form-row full">
-                    <div class="form-group">
-                        <label for="supported_crs">Supported CRS (optional)</label>
-                        <input type="text" id="supported_crs" name="supported_crs" placeholder="EPSG:4326,EPSG:3857">
-                        <span class="hint">Comma-separated list of supported projections</span>
-                    </div>
-                </div>
-                <button type="submit" class="btn btn-primary">+ Add Layer</button>
-            </form>
-        </div>
-        
-        <div class="card">
-            <h2>Current Layers ({layer_count})</h2>
-            <div class="layers-list">
-                {layers_html}
-            </div>
-        </div>
-    </div>
-    <script>
-        const tokenFull = document.getElementById('tokenFull').value;
-        const tokenMasked = tokenFull ? tokenFull.substring(0, 10) + '...' + tokenFull.substring(tokenFull.length - 4) : '(no token)';
-        let revealed = false;
-        
-        function toggleReveal() {{
-            const display = document.getElementById('tokenDisplay');
-            const btn = document.getElementById('revealBtn');
-            revealed = !revealed;
-            if (revealed) {{
-                display.textContent = tokenFull;
-                display.classList.add('revealed');
-                btn.textContent = 'Hide';
-            }} else {{
-                display.textContent = tokenMasked;
-                display.classList.remove('revealed');
-                btn.textContent = 'Show';
-            }}
-        }}
-        
-        function copyToken() {{
-            const btn = document.getElementById('copyBtn');
-            navigator.clipboard.writeText(tokenFull).then(() => {{
-                btn.textContent = 'Copied!';
-                btn.classList.add('copied');
-                setTimeout(() => {{
-                    btn.textContent = 'Copy';
-                    btn.classList.remove('copied');
-                }}, 2000);
-            }}).catch(() => {{
-                // Fallback for older browsers
-                const textarea = document.createElement('textarea');
-                textarea.value = tokenFull;
-                document.body.appendChild(textarea);
-                textarea.select();
-                document.execCommand('copy');
-                document.body.removeChild(textarea);
-                btn.textContent = 'Copied!';
-                btn.classList.add('copied');
-                setTimeout(() => {{
-                    btn.textContent = 'Copy';
-                    btn.classList.remove('copied');
-                }}, 2000);
-            }});
-        }}
-    </script>
-</body>
-</html>
-"""
-
-
-def render_admin_html(request: Request, message: str = "", token: str = "") -> str:
-    global layers_registry
-    base_url = str(request.base_url)
-    
-    if layers_registry:
-        layers_html_parts = []
-        for layer in layers_registry.values():
-            crs_info = layer.crs or "auto-detect"
-            bands_info = ",".join(map(str, layer.bands)) if layer.bands else "auto"
-            layers_html_parts.append(f"""
-                <div class="layer-item">
-                    <div class="layer-info">
-                        <div class="layer-name">{layer.name}</div>
-                        <div class="layer-path">{layer.path}</div>
-                        <div class="layer-meta">CRS: {crs_info} | Bands: {bands_info}</div>
-                    </div>
-                    <form method="POST" action="/admin/layers/{layer.name}/delete?token={token}" style="margin:0;">
-                        <input type="hidden" name="token" value="{token}">
-                        <button type="submit" class="btn btn-danger">Delete</button>
-                    </form>
-                </div>
-            """)
-        layers_html = "".join(layers_html_parts)
-    else:
-        layers_html = '<div class="empty-state">No layers configured. Add one above!</div>'
-    
-    message_html = ""
-    if message:
-        msg_class = "success" if "success" in message.lower() or "added" in message.lower() or "deleted" in message.lower() else "error"
-        message_html = f'<div class="message {msg_class}">{message}</div>'
-    
-    # Create masked token for display
-    if token and len(token) > 14:
-        token_masked = token[:10] + "..." + token[-4:]
-    elif token:
-        token_masked = token[:4] + "..."
-    else:
-        token_masked = "(no token available)"
-    
-    return ADMIN_HTML.format(
-        base_url=base_url,
-        message=message_html,
-        layers_html=layers_html,
-        layer_count=len(layers_registry),
-        token=token,
-        token_masked=token_masked,
-    )
-
-
-@app.get("/admin", response_class=HTMLResponse)
-def admin_page(request: Request, token_from_auth: str = Depends(ensure_auth), msg: str = "", token: str = "") -> HTMLResponse:
-    # Use token from query param if provided, otherwise from auth
-    effective_token = token or request.query_params.get("token", "") or token_from_auth
-    return HTMLResponse(content=render_admin_html(request, msg, effective_token))
-
-
-@app.post("/admin/layers")
-def add_layer(
-    request: Request,
-    _: str = Depends(ensure_auth),
-    name: str = Form(...),
-    title: str = Form(...),
-    path: str = Form(...),
-    crs: str = Form(""),
-    supported_crs: str = Form(""),
-    bands: str = Form(""),
-    token: str = Form(""),
-) -> RedirectResponse:
-    global layers_registry
-    
-    name = name.strip().replace(" ", "_")
-    if name in layers_registry:
-        return RedirectResponse(url=f"/admin?msg=Layer '{name}' already exists&token={token}", status_code=303)
-    
-    layer = LayerConfig(
-        name=name,
-        title=title.strip(),
-        path=path.strip(),
-        crs=crs.strip() if crs.strip() else None,
-        supported_crs=[c.strip() for c in supported_crs.split(",") if c.strip()] if supported_crs.strip() else None,
-        bands=[int(b.strip()) for b in bands.split(",") if b.strip()] if bands.strip() else None,
-    )
-    
-    layers_registry[name] = layer
-    save_layers_to_file(layers_registry)
-    
-    return RedirectResponse(url=f"/admin?msg=Layer '{name}' added successfully!&token={token}", status_code=303)
-
-
-@app.post("/admin/layers/{layer_name}/delete")
-def delete_layer(
-    request: Request,
-    layer_name: str,
-    _: str = Depends(ensure_auth),
-    token: str = Form(""),
-) -> RedirectResponse:
-    global layers_registry
-    
-    if layer_name not in layers_registry:
-        return RedirectResponse(url=f"/admin?msg=Layer '{layer_name}' not found&token={token}", status_code=303)
-    
-    del layers_registry[layer_name]
-    save_layers_to_file(layers_registry)
-    
-    return RedirectResponse(url=f"/admin?msg=Layer '{layer_name}' deleted&token={token}", status_code=303)
-
-
-@app.get("/admin/layers", response_class=Response)
-def list_layers_api(_: str = Depends(ensure_auth)) -> Response:
-    global layers_registry
-    data = [asdict(layer) for layer in layers_registry.values()]
-    return Response(content=json.dumps(data, indent=2), media_type="application/json")
+@app.get("/api/layers")
+def list_layers(_: str = Depends(user_token)) -> Response:
+    return Response(_config_json(), media_type="application/json")
 
 
 @app.get("/layer-extent/{layer_name}")
-def get_layer_extent(layer_name: str, token: str = Depends(ensure_auth)) -> Response:
-    """Get the geographic extent of a layer in EPSG:4326"""
-    if layer_name not in layers_registry:
-        raise HTTPException(status_code=404, detail=f"Layer {layer_name} not found")
-    
-    layer = layers_registry[layer_name]
-    file_path, gdal_env = get_raster_path_and_env(layer.path, token)
-    
-    try:
-        with rasterio.Env(**(gdal_env or {})):
-            with rasterio.open(file_path) as src:
-                bounds = src.bounds
-                src_crs = src.crs
-                
-                # Transform to EPSG:4326 if needed
-                if src_crs and src_crs.to_string() != "EPSG:4326":
-                    bounds_4326 = transform_bounds(src_crs, "EPSG:4326", *bounds)
-                else:
-                    bounds_4326 = bounds
-                
-                result = {
-                    "layer": layer_name,
-                    "source_crs": src_crs.to_string() if src_crs else "unknown",
-                    "source_bounds": {
-                        "minx": bounds.left,
-                        "miny": bounds.bottom,
-                        "maxx": bounds.right,
-                        "maxy": bounds.top,
-                    },
-                    "epsg4326_bounds": {
-                        "minx": bounds_4326[0],
-                        "miny": bounds_4326[1],
-                        "maxx": bounds_4326[2],
-                        "maxy": bounds_4326[3],
-                    },
-                    "wms_bbox_string": f"{bounds_4326[0]},{bounds_4326[1]},{bounds_4326[2]},{bounds_4326[3]}",
-                }
-                return Response(content=json.dumps(result, indent=2), media_type="application/json")
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to read layer extent: {exc}")
+def layer_extent(layer_name: str, token: str = Depends(user_token)) -> Response:
+    if layer_name in rasters:
+        layer = wms.get_layer_metadata(rasters[layer_name], token)
+        bbox = layer.bbox
+        if layer.crs and layer.crs.upper() != "EPSG:4326":
+            bbox = list(wms.transform_bounds(layer.crs, "EPSG:4326", *bbox, densify_pts=21))
+        return Response(json.dumps({"layer": layer_name, "kind": "raster", "epsg4326_bounds": bbox}),
+                        media_type="application/json")
+    if layer_name in features:
+        try:
+            bounds = wfs.layer_bbox(features[layer_name], token)
+        except Exception as exc:            # read as the caller: no grant means no extent
+            denied = "PERMISSION" in str(exc).upper() or "403" in str(exc)
+            raise HTTPException(status_code=403 if denied else 500,
+                                detail="You can't read this layer" if denied else "Couldn't read the layer's extent")
+        return Response(json.dumps({"layer": layer_name, "kind": "feature", "epsg4326_bounds": bounds}),
+                        media_type="application/json")
+    raise HTTPException(status_code=404, detail=f"Layer {layer_name} not found")
 
 
-@app.get("/wms")
-def wms_endpoint(request: Request, token: str = Depends(ensure_auth)) -> Response:
-    params = {k.lower(): v for k, v in request.query_params.items()}
-    service = params.get("service", "wms").upper()
-    request_type = params.get("request", "").lower()
+# ------------------------------------------------------------------ admin
 
-    if service != "WMS":
-        return wms_error("InvalidParameterValue", "SERVICE must be WMS")
+@app.post("/admin/rasters")
+def add_raster(request: Request, _: str = Depends(require_admin), name: str = Form(...), title: str = Form(...),
+               path: str = Form(...), crs: str = Form(""), bands: str = Form("")) -> RedirectResponse:
+    name = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+    if not path.strip().startswith("/Volumes/"):
+        raise HTTPException(status_code=400, detail="Raster path must be a /Volumes/... file")
+    with _config_lock:
+        rasters[name] = wms.LayerConfig(name=name, title=title.strip(), path=path.strip(),
+                                        crs=crs.strip() or None,
+                                        bands=[int(b) for b in bands.split(",") if b.strip()] or None)
+        where = save_config()
+    return RedirectResponse(f"/admin?msg=Raster+{name}+saved+to+{where}", status_code=303)
 
-    if request_type == "getcapabilities":
-        xml_body = build_capabilities_xml(request, layers_registry, token)
-        return Response(content=xml_body, media_type="text/xml")
 
-    if request_type != "getmap":
-        return wms_error("OperationNotSupported", "Only GetCapabilities and GetMap are supported")
+@app.post("/admin/features")
+def add_feature(request: Request, _: str = Depends(require_admin), name: str = Form(...), title: str = Form(...),
+                geometry_column: str = Form(...), table: str = Form(""), sql: str = Form(""),
+                id_column: str = Form(""), max_features: int = Form(wfs.DEFAULT_COUNT)) -> RedirectResponse:
+    name = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+    table, sql = table.strip(), sql.strip()
+    if bool(table) == bool(sql):
+        raise HTTPException(status_code=400, detail="Give either a table (catalog.schema.table) or a SQL query")
+    if table and not re.fullmatch(r"[^.\s`]+\.[^.\s`]+\.[^.\s`]+", table):
+        raise HTTPException(status_code=400, detail="Table must be catalog.schema.table")
+    with _config_lock:
+        features[name] = wfs.FeatureLayer(name=name, title=title.strip(), geometry_column=geometry_column.strip(),
+                                          table=table or None, sql=validate_select(sql) if sql else None,
+                                          id_column=id_column.strip() or None, max_features=int(max_features))
+        wfs.forget_layer(name)
+        where = save_config()
+    return RedirectResponse(f"/admin?msg=Feature+layer+{name}+saved+to+{where}", status_code=303)
 
-    layers_param = params.get("layers")
-    if not layers_param:
-        return wms_error("MissingParameterValue", "LAYERS is required")
-    layer_name = layers_param.split(",")[0]
-    if layer_name not in layers_registry:
-        return wms_error("LayerNotDefined", f"Layer {layer_name} not found")
 
-    layer = get_layer_metadata(layers_registry[layer_name], token)
-    bbox_raw = params.get("bbox")
-    crs = params.get("crs") or params.get("srs") or layer.crs
-    width = params.get("width")
-    height = params.get("height")
-    fmt = params.get("format", "image/png").lower()
-    transparent = params.get("transparent", "false").lower() in ("true", "1", "yes")
+@app.post("/admin/{kind}/{name}/delete")
+def delete_layer(kind: str, name: str, _: str = Depends(require_admin)) -> RedirectResponse:
+    registry = rasters if kind == "rasters" else features if kind == "features" else None
+    if registry is None or name not in registry:
+        raise HTTPException(status_code=404, detail="Layer not found")
+    with _config_lock:
+        del registry[name]
+        save_config()
+    return RedirectResponse(f"/admin?msg={name}+deleted", status_code=303)
 
-    if not bbox_raw or not width or not height or not crs:
-        return wms_error("MissingParameterValue", "BBOX, CRS/SRS, WIDTH, HEIGHT are required")
 
-    if fmt not in DEFAULT_ALLOWED_FORMATS:
-        return wms_error("InvalidFormat", f"FORMAT {fmt} is not supported")
+# ------------------------------------------------------------------ pages
 
-    if crs not in get_supported_crs(layer, token):
-        return wms_error("InvalidCRS", f"CRS {crs} is not supported for this layer")
+PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{title}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:980px;margin:32px auto;padding:0 20px;color:#1b3139;background:#f9f7f4}}
+h1{{color:#ff3621;margin-bottom:4px}} h2{{border-bottom:2px solid #eee;padding-bottom:6px;margin-top:32px}}
+code,pre{{background:#fff;border:1px solid #e6e1d9;border-radius:6px;padding:2px 6px;font-size:13px}}
+pre{{padding:12px;overflow:auto}} table{{border-collapse:collapse;width:100%;background:#fff}}
+td,th{{border:1px solid #e6e1d9;padding:6px 8px;text-align:left;font-size:14px;vertical-align:top}}
+form.inline{{display:inline}} input,textarea{{width:100%;padding:6px;margin:3px 0 8px;font:inherit;box-sizing:border-box}}
+button{{background:#ff3621;color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer}}
+button.del{{background:#888;padding:3px 8px}} .msg{{background:#e7f5ea;border:1px solid #9fd3a8;padding:8px;border-radius:6px}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:24px}} .muted{{color:#6b7b80;font-size:13px}}
+</style></head><body>{body}</body></html>"""
 
-    try:
-        width = int(width)
-        height = int(height)
-        minx, miny, maxx, maxy = parse_bbox(bbox_raw, crs)
-    except Exception as exc:
-        return wms_error("InvalidParameterValue", str(exc))
 
-    bands = layer.bands or []
-    file_path, gdal_env = get_raster_path_and_env(layer.path, token)
-    
-    # CRS:84 is equivalent to EPSG:4326 but with lon,lat axis order
-    target_crs = "EPSG:4326" if crs == "CRS:84" else crs
-    
-    try:
-        with rasterio.Env(**(gdal_env or {})):
-            with rasterio.open(file_path) as src:
-                if not bands:
-                    if src.count >= 3:
-                        bands = [1, 2, 3]
-                    else:
-                        bands = [1]
-                
-                # Calculate best overview level for the requested resolution
-                overview_level = None
-                if src.overviews(bands[0]):
-                    # Calculate request resolution
-                    request_res_x = (maxx - minx) / width
-                    request_res_y = (maxy - miny) / height
-                    request_res = max(request_res_x, request_res_y)
-                    
-                    # Get native resolution
-                    native_res = max(abs(src.transform.a), abs(src.transform.e))
-                    
-                    if native_res > 0:
-                        # Find best overview (each level is typically 2x)
-                        overviews = src.overviews(bands[0])
-                        for i, ovr in enumerate(overviews):
-                            ovr_res = native_res * ovr
-                            if ovr_res <= request_res * 1.5:  # Allow some margin
-                                overview_level = i
-                
-                resampling = Resampling.bilinear
-                transform = from_bounds(minx, miny, maxx, maxy, width, height)
-                
-                # Open with overview level if beneficial
-                if overview_level is not None:
-                    with rasterio.open(file_path, overview_level=overview_level) as ovr_src:
-                        with WarpedVRT(
-                            ovr_src,
-                            crs=target_crs,
-                            transform=transform,
-                            width=width,
-                            height=height,
-                            resampling=resampling,
-                        ) as vrt:
-                            data = vrt.read(indexes=bands, out_shape=(len(bands), height, width))
-                            raw_mask = vrt.dataset_mask(out_shape=(height, width))
-                else:
-                    with WarpedVRT(
-                        src,
-                        crs=target_crs,
-                        transform=transform,
-                        width=width,
-                        height=height,
-                        resampling=resampling,
-                    ) as vrt:
-                        data = vrt.read(indexes=bands, out_shape=(len(bands), height, width))
-                        raw_mask = vrt.dataset_mask(out_shape=(height, width))
-                
-                # Only apply mask if it has meaningful data
-                if raw_mask is not None and np.any(raw_mask == 0):
-                    mask = raw_mask == 0
-                else:
-                    mask = None
-    except Exception as exc:
-        return wms_error("InternalError", f"Failed to read raster: {exc}", http_status=500)
+def connect_section(request: Request) -> str:
+    base = public_base_url(request)
+    host = workspace_host()
+    return f"""
+<h2>Connect a GIS tool</h2>
+<table>
+<tr><th>Service</th><th>URL</th></tr>
+<tr><td>WMS 1.3.0 (rasters)</td><td><code>{base}/wms</code></td></tr>
+<tr><td>WFS 2.0 (vector features)</td><td><code>{base}/wfs</code></td></tr>
+</table>
+<p>Every request needs a Databricks sign-in. Clients send <code>Authorization: Bearer &lt;Databricks OAuth token&gt;</code>;
+data is read as you, with your Unity Catalog permissions.</p>
+<ul>
+<li><b>QGIS</b>: use the <b>Databricks DBSQL Connector</b> plugin → <i>Add Databricks Map Service</i>, or set up QGIS's built-in
+OAuth2 sign-in (Authorization Code with PKCE; authorise <code>https://{host}/oidc/v1/authorize</code>,
+token <code>https://{host}/oidc/v1/token</code>, scope <code>all-apis offline_access</code>, redirect <code>http://localhost:8020/</code>,
+and the client ID of an OAuth app connection your account admin registers for QGIS).</li>
+<li><b>ArcGIS, GDAL and scripts</b>: see the connection guides in the project's <code>docs/</code> folder.</li>
+</ul>"""
 
-    try:
-        image_bytes = render_image(data, mask, DEFAULT_ALLOWED_FORMATS[fmt], transparent)
-    except Exception as exc:
-        return wms_error("InternalError", str(exc), http_status=500)
 
-    return Response(content=image_bytes, media_type=fmt)
+@app.get("/", response_class=HTMLResponse)
+@app.get("/connect", response_class=HTMLResponse)
+def home(request: Request, _: str = Depends(user_token)) -> HTMLResponse:
+    rows = "".join(f"<tr><td>WMS</td><td><code>{html.escape(n)}</code></td><td>{html.escape(r.title)}</td></tr>" for n, r in rasters.items())
+    rows += "".join(f"<tr><td>WFS</td><td><code>{wfs.PREFIX}:{html.escape(n)}</code></td><td>{html.escape(f.title)}</td></tr>" for n, f in features.items())
+    body = f"""<h1>{APP_TITLE}</h1><p class="muted">Signed in as {html.escape(user_email(request) or 'unknown')}
+· <a href="/admin">Manage layers</a></p>{connect_section(request)}
+<h2>Layers</h2><table><tr><th>Service</th><th>Name</th><th>Title</th></tr>{rows or '<tr><td colspan=3>No layers yet</td></tr>'}</table>"""
+    return HTMLResponse(PAGE.format(title=APP_TITLE, body=body))
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin(request: Request, msg: str = "", _: str = Depends(user_token)) -> HTMLResponse:
+    can_edit = bool(ADMIN_EMAILS) and (user_email(request) or "").lower() in ADMIN_EMAILS
+
+    def del_btn(kind, name):
+        return (f'<form class="inline" method="post" action="/admin/{kind}/{html.escape(name)}/delete">'
+                f'<button class="del">Delete</button></form>') if can_edit else ""
+    r_rows = "".join(f"<tr><td><code>{html.escape(n)}</code></td><td>{html.escape(r.title)}</td><td><code>{html.escape(r.path)}</code></td>"
+                     f"<td>{del_btn('rasters', n)}</td></tr>" for n, r in rasters.items())
+    f_rows = "".join(f"<tr><td><code>{html.escape(n)}</code></td><td>{html.escape(f.title)}</td>"
+                     f"<td><code>{html.escape(f.table or (f.sql or '')[:120])}</code></td><td>{html.escape(f.geometry_column)}</td>"
+                     f"<td>{del_btn('features', n)}</td></tr>" for n, f in features.items())
+    forms = """
+<div class="grid"><form method="post" action="/admin/rasters"><h3>Add a raster (WMS)</h3>
+Name<input name="name" required> Title<input name="title" required>
+Volume path<input name="path" placeholder="/Volumes/catalog/schema/volume/file.tif" required>
+CRS (optional)<input name="crs" placeholder="auto-detect"> Bands (optional)<input name="bands" placeholder="1,2,3">
+<button>Save raster</button></form>
+<form method="post" action="/admin/features"><h3>Add a feature layer (WFS)</h3>
+Name<input name="name" required> Title<input name="title" required>
+Table<input name="table" placeholder="catalog.schema.table">
+or SQL (one read-only SELECT)<textarea name="sql" rows="4" placeholder="SELECT id, name, ST_POINT(lon, lat, 4326) AS geom FROM ..."></textarea>
+Geometry column<input name="geometry_column" required placeholder="geom"> ID column (optional, enables paging)<input name="id_column">
+Max features per request<input name="max_features" type="number" value="10000">
+<button>Save feature layer</button></form></div>""" if can_edit else '<p class="muted">You can view layers; only admins can change them.</p>'
+    body = f"""<h1>Manage layers</h1><p class="muted"><a href="/">← Connect</a> · stored in <code>{html.escape(CONFIG_SOURCE if not LAYERS_CONFIG_PATH else LAYERS_CONFIG_PATH)}</code></p>
+{f'<p class="msg">{html.escape(msg)}</p>' if msg else ''}
+<h2>Rasters (WMS)</h2><table><tr><th>Name</th><th>Title</th><th>Path</th><th></th></tr>{r_rows or '<tr><td colspan=4>None</td></tr>'}</table>
+<h2>Feature layers (WFS)</h2><table><tr><th>Name</th><th>Title</th><th>Source</th><th>Geometry</th><th></th></tr>{f_rows or '<tr><td colspan=5>None</td></tr>'}</table>
+{forms}"""
+    return HTMLResponse(PAGE.format(title="Manage layers", body=body))
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    port = int(os.environ.get("DATABRICKS_APP_PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
-
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("DATABRICKS_APP_PORT", 8000)))  # nosec B104 - Databricks Apps routes traffic to the container; required
