@@ -15,7 +15,7 @@ Every request is read **as the signed-in user**, so their Unity Catalog grants, 
                                                                                                                  └──────────────────────┘
 ```
 
-> **New here?** [Getting started](docs/getting-started.md) takes you from nothing to these layers on a QGIS map in about 20 minutes, step by step.
+> **New here?** [Getting started](docs/getting-started.md) takes you from nothing to these layers on a QGIS map in about 20 minutes, step by step. The full user guide is also at **[danny-db.github.io/databricks-ogc-services](https://danny-db.github.io/databricks-ogc-services/)**.
 
 [![Setup video: Databricks OGC Services, step by step (3 min 46 s)](docs/setup-video-thumbnail.jpg)](https://youtu.be/K_V765OfF88)
 
